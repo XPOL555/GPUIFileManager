@@ -2,11 +2,12 @@
 //! native Explorer context menu (IContextMenu).
 //!
 //! Everything here runs on the UI thread (COM STA). `show_context_menu` runs a
-//! nested Win32 modal loop, so callers must NOT hold a GPUI borrow while
-//! calling it — see `FileManager::open_context_menu`.
+//! nested Win32 modal loop, so callers must not be inside `describe` while
+//! calling it.
 
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub struct Drive {
     pub root: PathBuf,
     pub label: String,
@@ -44,14 +45,6 @@ pub fn is_home(path: &Path) -> bool {
     home().is_some_and(|home| home.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
 }
 
-/// Native handle of a window, e.g. a GPUI `Window`.
-pub fn hwnd(window: &impl raw_window_handle::HasWindowHandle) -> Option<isize> {
-    match window.window_handle().ok()?.as_raw() {
-        raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
-        _ => None,
-    }
-}
-
 #[cfg(windows)]
 pub use win::*;
 
@@ -63,7 +56,8 @@ mod win {
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+        ScreenToClient,
     };
     use windows::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
@@ -76,6 +70,7 @@ mod win {
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree,
     };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, GetKeyState, VK_SHIFT};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
@@ -103,7 +98,7 @@ mod win {
     }
 
     pub fn init_com() {
-        // GPUI normally already did OleInitialize on this thread; this is a no-op then.
+        // OLE drag and drop needs a COM apartment on this thread.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
@@ -259,10 +254,30 @@ mod win {
         }
     }
 
-    /// Moves a window without clamping or activating it (the tab drag preview).
-    pub fn set_window_origin(hwnd: isize, (x, y): ScreenPoint) {
+    /// The work area (screen pixels: left, top, right, bottom) of the primary monitor.
+    pub fn primary_work_area() -> (i32, i32, i32, i32) {
         unsafe {
-            let _ = SetWindowPos(HWND(hwnd as _), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let r = info.rcWork;
+                (r.left, r.top, r.right, r.bottom)
+            } else {
+                (0, 0, 1920, 1080)
+            }
+        }
+    }
+
+    /// Monitor DPI scale (physical pixels per logical pixel) at screen point `at`.
+    pub fn dpi_scale_at((x, y): ScreenPoint) -> f32 {
+        unsafe {
+            let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x > 0 {
+                dpi_x as f32 / 96.0
+            } else {
+                1.0
+            }
         }
     }
 
@@ -292,6 +307,14 @@ mod win {
         unsafe {
             let _ = EnableWindow(HWND(hwnd as _), false);
         }
+    }
+
+    /// Window scale: physical pixels per logical pixel.
+    pub fn dpi_scale(hwnd: isize) -> f32 {
+        if hwnd == 0 {
+            return 1.0;
+        }
+        unsafe { GetDpiForWindow(HWND(hwnd as _)) as f32 / 96.0 }
     }
 
     thread_local! {
@@ -557,8 +580,16 @@ mod fallback {
         4.
     }
     pub fn move_window(_hwnd: isize, _origin: ScreenPoint, _anchor: ScreenPoint) {}
-    pub fn set_window_origin(_hwnd: isize, _origin: ScreenPoint) {}
     pub fn disable_window(_hwnd: isize) {}
+    pub fn dpi_scale(_hwnd: isize) -> f32 {
+        1.0
+    }
+    pub fn dpi_scale_at(_at: ScreenPoint) -> f32 {
+        1.0
+    }
+    pub fn primary_work_area() -> (i32, i32, i32, i32) {
+        (0, 0, 1920, 1080)
+    }
     pub fn work_area_at(at: ScreenPoint) -> (i32, i32, i32, i32) {
         (at.0, at.1, at.0 + 1024, at.1 + 768)
     }

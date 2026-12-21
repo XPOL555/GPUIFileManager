@@ -9,15 +9,42 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+static WAKE: OnceLock<fn()> = OnceLock::new();
+
+/// Registers a callback invoked when a background file operation completes.
+pub fn set_wake(f: fn()) {
+    let _ = WAKE.set(f);
+}
+
+fn notify_wake() {
+    if let Some(wake) = WAKE.get() {
+        wake();
+    }
+}
 
 /// Files the app cut to the clipboard: drawn faded until they are pasted, or until the
 /// clipboard's `sequence` number moves on (something else was copied).
+#[derive(Clone)]
 pub struct CutFiles {
     pub sequence: u32,
     pub paths: HashSet<PathBuf>,
 }
 
-impl gpui_kit::Global for CutFiles {}
+static CUT: Mutex<Option<CutFiles>> = Mutex::new(None);
+
+pub fn cut_files() -> Option<CutFiles> {
+    CUT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn set_cut_files(cut: Option<CutFiles>) {
+    *CUT.lock().unwrap_or_else(|e| e.into_inner()) = cut;
+}
+
+pub fn clear_cut_files() {
+    set_cut_files(None);
+}
 
 /// A file operation, run by `run`.
 #[derive(Clone, Debug)]
@@ -112,22 +139,25 @@ impl Drop for Running {
     }
 }
 
-/// Runs `op` on its own thread; the future resolves when it is done. `Err` carries the
-/// system's message for the user (empty if there is none); a cancel is not an error.
-/// `owner` (a window handle) owns the shell's dialogs.
-pub fn run(op: FileOp, owner: isize) -> impl Future<Output = Result<(), String>> {
-    let (done, result) = futures::channel::oneshot::channel();
+/// Runs `op` on its own thread. The receiver yields the result when it is done.
+/// `Err` carries the system's message for the user (empty if there is none); a cancel
+/// is not an error. `owner` (a window handle) owns the shell's dialogs.
+pub fn run(op: FileOp, owner: isize) -> std::sync::mpsc::Receiver<Result<(), String>> {
+    let (done, result) = std::sync::mpsc::channel();
     let running = Running::start();
     let spawned = std::thread::Builder::new().name("file-operation".into()).spawn(move || {
         let _running = running;
         let _ = done.send(perform(&op, owner));
+        drop(_running);
+        notify_wake();
     });
-    async move {
-        match spawned {
-            Ok(_) => result.await.unwrap_or_else(|_| Err(String::new())),
-            Err(_) => Err(String::new()),
-        }
+    if spawned.is_err() {
+        let (done, result) = std::sync::mpsc::channel();
+        let _ = done.send(Err(String::new()));
+        notify_wake();
+        return result;
     }
+    result
 }
 
 #[cfg(windows)]

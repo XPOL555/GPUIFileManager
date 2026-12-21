@@ -1,10 +1,9 @@
 //! UI strings. The language lives in `Settings`, which views read while rendering,
 //! so `set_language` re-translates every open window in place.
 
-use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
-use crate::app::ViewMode;
+use crate::view_mode::ViewMode;
 use crate::settings::Settings;
 use crate::shell::KnownFolder;
 use crate::theme::{Accent, ThemeChoice};
@@ -29,14 +28,6 @@ impl Language {
         }
     }
 
-    /// Locale code for gpui-component's built-in strings.
-    fn code(self) -> &'static str {
-        match self {
-            Language::English => "en",
-            Language::Italian => "it",
-        }
-    }
-
     fn strings(self) -> &'static Strings {
         match self {
             Language::English => &EN,
@@ -45,23 +36,22 @@ impl Language {
     }
 }
 
-pub fn language(cx: &App) -> Language {
-    cx.try_global::<Settings>().map(|s| s.language).unwrap_or_default()
+pub fn language() -> Language {
+    Settings::current().language
 }
 
-/// Applies the language stored in `Settings` to gpui-component's own strings, and to
-/// the text under dragged files. Call once at startup.
-pub fn init(cx: &App) {
-    apply(language(cx));
+/// Applies the language stored in `Settings` to the text under dragged files.
+/// Call once at startup.
+pub fn init() {
+    apply(language());
 }
 
-pub fn set_language(language: Language, cx: &mut App) {
+pub fn set_language(language: Language) {
     apply(language);
-    Settings::update(cx, |s| s.language = language);
+    Settings::apply(|s| s.language = language);
 }
 
 fn apply(language: Language) {
-    gpui_kit::component::set_locale(language.code());
     let s = language.strings();
     crate::dnd::set_labels(crate::dnd::DropLabels {
         move_to: s.drop_move,
@@ -73,8 +63,8 @@ fn apply(language: Language) {
 }
 
 /// Strings for the current language.
-pub fn t(cx: &App) -> &'static Strings {
-    language(cx).strings()
+pub fn strings() -> &'static Strings {
+    language().strings()
 }
 
 pub struct Strings {
@@ -93,6 +83,9 @@ pub struct Strings {
     pub language: &'static str,
     pub open: &'static str,
     pub open_new_tab: &'static str,
+    pub new_tab: &'static str,
+    /// Close button on a tab; the folder's name.
+    pub close_tab: fn(&str) -> String,
     pub open_new_window: &'static str,
     pub copy_path: &'static str,
     pub properties: &'static str,
@@ -243,6 +236,8 @@ static EN: Strings = Strings {
     language: "Language",
     open: "Open",
     open_new_tab: "Open in new tab",
+    new_tab: "New tab",
+    close_tab: |name| format!("Close {name}"),
     open_new_window: "Open in new window",
     copy_path: "Copy path",
     properties: "Properties",
@@ -360,6 +355,8 @@ static IT: Strings = Strings {
     language: "Lingua",
     open: "Apri",
     open_new_tab: "Apri in una nuova scheda",
+    new_tab: "Nuova scheda",
+    close_tab: |name| format!("Chiudi {name}"),
     open_new_window: "Apri in una nuova finestra",
     copy_path: "Copia percorso",
     properties: "Proprietà",

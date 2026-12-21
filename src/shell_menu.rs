@@ -13,6 +13,7 @@ use crate::shell::ScreenPoint;
 use crate::shell_images::Bitmap;
 
 /// An entry of Explorer's menu.
+#[derive(Clone)]
 pub struct ShellItem {
     /// What `ShellMenu::invoke` takes; 0 for submenus and separators.
     pub id: u32,
@@ -656,7 +657,7 @@ mod tests {
     fn set_icon(items: &mut [ShellItem], key: u32, icon: &Bitmap) -> bool {
         for item in items {
             if item.key == key {
-                item.icon = Some(Bitmap { width: icon.width, height: icon.height, bgra: icon.bgra.clone() });
+                item.icon = Some(icon.clone());
                 return true;
             }
             if set_icon(&mut item.children, key, icon) {

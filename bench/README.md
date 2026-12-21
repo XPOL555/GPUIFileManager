@@ -33,8 +33,8 @@ Under `%TEMP%\fm-bench\fixtures`, outside the repository. Each is made once; a
 
 **FileManager, scripted.** One warm-up run (not counted), then 5 runs, each a fresh process
 with a fresh settings folder (`APPDATA` points to the scratch folder). With `FM_BENCH=<file>`
-set, the app appends JSON lines there (`src/bench.rs`, `src/app/bench.rs`; nothing runs when
-it is unset):
+set, the app appends JSON lines there (`src/bench.rs`, driven from the taut host after each
+paint; nothing runs when it is unset):
 
 - `listed`: a folder's listing is in the table and the frame that shows it has been painted
   (a marker painted last in the window). `list_ms` is from the request to the sorted rows,
