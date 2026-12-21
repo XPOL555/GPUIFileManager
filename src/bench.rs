@@ -1,7 +1,7 @@
 //! Opt-in measurements for `bench/`. With `FM_BENCH=<file>` set, the app writes events
 //! there as JSON lines (milliseconds since the process was created, memory counters)
-//! and runs the steps listed in the file `FM_BENCH_STEPS` names (`app::bench`). Unset,
-//! nothing is recorded and nothing runs.
+//! and runs the steps listed in the file `FM_BENCH_STEPS` names. Unset, nothing is
+//! recorded and nothing runs.
 
 use std::fs::File;
 use std::io::Write as _;

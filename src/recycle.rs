@@ -5,25 +5,64 @@
 //! shell (`file_ops`), so conflicts and progress show its dialogs.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui_kit::SharedString;
-
-use crate::fs::Entry;
+use crate::fs::{Entry, EntryExtra, SharedText};
 
 /// Whether the bin held something when last checked, for its icon.
 static FULL: AtomicBool = AtomicBool::new(false);
+static WAKE: OnceLock<fn()> = OnceLock::new();
+static CHECKING: AtomicBool = AtomicBool::new(false);
+static RECHECK: AtomicBool = AtomicBool::new(false);
+
+/// Registers a callback invoked from `check_async` when the bin's empty / full state changes.
+pub fn set_wake(f: fn()) {
+    let _ = WAKE.set(f);
+}
+
+fn notify_wake() {
+    if let Some(wake) = WAKE.get() {
+        wake();
+    }
+}
 
 pub fn looks_full() -> bool {
-    FULL.load(Ordering::Relaxed)
+    FULL.load(Ordering::Acquire)
 }
 
 /// Looks at the bins again; returns whether the empty / full state changed.
 pub fn check() -> bool {
     let full = !is_empty();
-    FULL.swap(full, Ordering::Relaxed) != full
+    FULL.swap(full, Ordering::AcqRel) != full
+}
+
+/// Runs `check()` on a lightweight background thread and invokes the wake callback if
+/// the empty / full state changed. Concurrent calls are coalesced so at most one check
+/// runs at a time, re-running once if another request arrives mid-check.
+pub fn check_async() {
+    RECHECK.store(true, Ordering::SeqCst);
+    if CHECKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("recycle-check".into()).spawn(|| {
+        loop {
+            RECHECK.store(false, Ordering::SeqCst);
+            if check() {
+                notify_wake();
+            }
+            if !RECHECK.load(Ordering::SeqCst) {
+                CHECKING.store(false, Ordering::SeqCst);
+                if !RECHECK.load(Ordering::SeqCst) || CHECKING.swap(true, Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+    });
+    if spawned.is_err() {
+        CHECKING.store(false, Ordering::SeqCst);
+    }
 }
 
 /// What a `$I…` file says about a deleted item.
@@ -48,7 +87,7 @@ pub fn parse_info(bytes: &[u8]) -> Option<Info> {
         }
         _ => return None,
     };
-    let wide: Vec<u16> = name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+    let wide: Vec<u16> = name.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).take_while(|&c| c != 0).collect();
     if wide.is_empty() {
         return None;
     }
@@ -104,23 +143,30 @@ fn entry(info: Info, data: PathBuf, meta: &std::fs::Metadata) -> Entry {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| info.original.to_string_lossy().into_owned());
-    let ext: SharedString = if is_dir {
-        SharedString::default()
+    let ext: SharedText = if is_dir {
+        SharedText::default()
     } else {
-        Path::new(&name).extension().map(|e| e.to_string_lossy().to_lowercase().into()).unwrap_or_default()
+        Path::new(&name)
+            .extension()
+            .map(|e| SharedText::from(e.to_string_lossy().to_lowercase()))
+            .unwrap_or_default()
     };
     Entry {
         name: name.into(),
-        path: data,
+        dir: crate::fs::empty_dir(),
         is_dir,
         hidden: false,
         size: info.size,
-        modified: info.deleted,
+        modified_ticks: crate::fs::system_time_to_ticks(info.deleted),
         ext,
         attrs: attributes(meta),
+        extra: None,
+    }
+    .with_extra(EntryExtra {
+        full_path: Some(data),
         origin: Some(Arc::from(info.original.parent().unwrap_or(Path::new("")))),
         folder_size: None,
-    }
+    })
 }
 
 #[cfg(windows)]
@@ -298,13 +344,14 @@ mod tests {
         assert!(!file.exists());
         let listed = list().into_iter().find(|e| e.name.as_ref() == file.file_name().unwrap().to_str().unwrap());
         let listed = listed.expect("the deleted file is in the bin");
-        assert_eq!(listed.origin.as_deref(), Some(root.as_path()));
+        assert_eq!(listed.origin(), Some(root.as_path()));
         assert_eq!(listed.size, 3);
         assert!(!is_empty());
 
-        perform(&FileOp::Restore { items: vec![(listed.path.clone(), file.clone())] }, 0).unwrap();
+        let listed_path = listed.path();
+        perform(&FileOp::Restore { items: vec![(listed_path.clone(), file.clone())] }, 0).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "bin");
-        assert!(!listed.path.exists() && !info_file(&listed.path).unwrap().exists());
+        assert!(!listed_path.exists() && !info_file(&listed_path).unwrap().exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

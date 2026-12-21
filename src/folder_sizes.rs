@@ -10,14 +10,26 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use futures::StreamExt as _;
-use futures::channel::mpsc;
-use gpui_kit::*;
+use std::sync::mpsc;
 
 use crate::fs::FolderSize;
+
+static WAKE: OnceLock<fn()> = OnceLock::new();
+
+/// Registers a callback invoked from worker threads whenever folder size reports
+/// are ready to be polled.
+pub fn set_wake(f: fn()) {
+    let _ = WAKE.set(f);
+}
+
+fn notify_wake() {
+    if let Some(wake) = WAKE.get() {
+        wake();
+    }
+}
 
 const WORKERS: usize = 2;
 /// A finished size is reused this long before the folder is walked again.
@@ -95,24 +107,22 @@ pub struct FolderSizes {
     /// Folders queued or being walked, with the cancel of the listing that asked.
     pending: HashMap<PathBuf, Cancel>,
     queue: Arc<Queue>,
-    report: mpsc::UnboundedSender<Report>,
+    report: mpsc::Sender<Report>,
     enabled: bool,
     exclusions: Arc<Vec<String>>,
 }
 
-impl EventEmitter<SizesChanged> for FolderSizes {}
+static SIZES: Mutex<Option<FolderSizes>> = Mutex::new(None);
+static REPORTS: Mutex<Option<mpsc::Receiver<Report>>> = Mutex::new(None);
 
-struct Handle(Entity<FolderSizes>);
-
-impl Global for Handle {}
-
-pub fn entity(cx: &App) -> Entity<FolderSizes> {
-    cx.global::<Handle>().0.clone()
+fn with_sizes<R>(f: impl FnOnce(&mut FolderSizes) -> R) -> R {
+    let mut slot = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    f(slot.get_or_insert_with(FolderSizes::empty))
 }
 
-/// Starts the workers and the task that files their reports. Call once at startup.
-pub fn init(cx: &mut App) {
-    let (report_tx, mut report_rx) = mpsc::unbounded();
+/// Starts the workers. Call once at startup.
+pub fn init() {
+    let (report_tx, report_rx) = mpsc::channel();
     let queue = Arc::new(Queue { jobs: Mutex::new(VecDeque::new()), wake: Condvar::new() });
     for i in 0..WORKERS {
         let (queue, report) = (queue.clone(), report_tx.clone());
@@ -122,18 +132,24 @@ pub fn init(cx: &mut App) {
                 loop {
                     let job = queue.pop();
                     if job.cancel.is_cancelled() {
-                        report.unbounded_send(Report { path: job.path, size: None }).ok();
+                        if report.send(Report { path: job.path, size: None }).is_ok() {
+                            notify_wake();
+                        }
                         continue;
                     }
                     let size = walk(&job.path, &job.exclusions, &job.cancel, &mut |running| {
-                        report.unbounded_send(Report { path: job.path.clone(), size: Some(running) }).ok();
+                        if report.send(Report { path: job.path.clone(), size: Some(running) }).is_ok() {
+                            notify_wake();
+                        }
                     });
-                    report.unbounded_send(Report { path: job.path, size }).ok();
+                    if report.send(Report { path: job.path, size }).is_ok() {
+                        notify_wake();
+                    }
                 }
             })
             .expect("spawn folder size worker");
     }
-    let sizes = cx.new(|_| FolderSizes {
+    *SIZES.lock().unwrap_or_else(|e| e.into_inner()) = Some(FolderSizes {
         cache: HashMap::new(),
         pending: HashMap::new(),
         queue,
@@ -141,24 +157,50 @@ pub fn init(cx: &mut App) {
         enabled: false,
         exclusions: Arc::new(Vec::new()),
     });
-    cx.set_global(Handle(sizes.clone()));
+    *REPORTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(report_rx);
+}
 
-    cx.spawn(async move |cx| {
-        while let Some(first) = report_rx.next().await {
-            // Let a burst of reports pile up, then redraw once.
-            cx.background_executor().timer(Duration::from_millis(12)).await;
-            let mut batch = vec![first];
-            while let Ok(more) = report_rx.try_recv() {
-                batch.push(more);
-            }
-            sizes.update(cx, |sizes, cx| sizes.file(batch, cx));
+/// Files any reports that have arrived. `None` when nothing new came in.
+pub fn poll() -> Option<SizesChanged> {
+    let batch = {
+        let slot = REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+        let rx = slot.as_ref()?;
+        let first = rx.try_recv().ok()?;
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
         }
-    })
-    .detach();
+        batch
+    };
+    Some(with_sizes(|sizes| sizes.file(batch)))
+}
+
+pub fn configure(enabled: bool, exclusions: &[String]) -> bool {
+    with_sizes(|sizes| sizes.configure(enabled, exclusions))
+}
+
+pub fn lookup(path: &Path) -> Option<FolderSize> {
+    with_sizes(|sizes| sizes.lookup(path))
+}
+
+pub fn request(paths: Vec<PathBuf>, cancel: &Cancel, force: bool) {
+    with_sizes(|sizes| sizes.request(paths, cancel, force));
 }
 
 impl FolderSizes {
-    fn file(&mut self, batch: Vec<Report>, cx: &mut Context<Self>) {
+    fn empty() -> Self {
+        let (report, _) = mpsc::channel();
+        Self {
+            cache: HashMap::new(),
+            pending: HashMap::new(),
+            queue: Arc::new(Queue { jobs: Mutex::new(VecDeque::new()), wake: Condvar::new() }),
+            report,
+            enabled: false,
+            exclusions: Arc::new(Vec::new()),
+        }
+    }
+
+    fn file(&mut self, batch: Vec<Report>) -> SizesChanged {
         let mut requeue = false;
         for Report { path, size } in batch {
             match size {
@@ -181,7 +223,7 @@ impl FolderSizes {
                 self.cache.remove(&path);
             }
         }
-        cx.emit(SizesChanged { requeue });
+        SizesChanged { requeue }
     }
 
     /// Follows the settings: turning the sizes off or changing the exclusions forgets
@@ -268,7 +310,7 @@ pub fn walk(
         };
         for item in items {
             seen = seen.wrapping_add(1);
-            if seen % 256 == 0 {
+            if seen.is_multiple_of(256) {
                 if cancel.is_cancelled() {
                     return None;
                 }
@@ -306,7 +348,6 @@ pub fn walk(
 
 #[cfg(test)]
 mod tests {
-    // Not `super::*`: that glob includes gpui_kit's `test` macro, which shadows `#[test]`.
     use super::{Cancel, walk};
     use crate::fs::FolderSize;
     use std::path::PathBuf;

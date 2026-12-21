@@ -6,7 +6,7 @@ A lightweight, fast file manager for Windows, written in Rust.
 
 The goal is File Pilot-level speed with **bounded, predictable memory use**, even on huge trees such as Unreal Engine projects. There are no recursive folder sizes and no recursive watchers. Folder sizes will only be computed on demand, they will be cancellable, and they will skip heavy folders (`Intermediate`, `DerivedDataCache`, `.git`, `node_modules`, …) by default.
 
-The UI is built with [gpui-kit](https://crates.io/crates/gpui-kit), which packages Zed's GPUI together with Longbridge's `gpui-component`.
+The UI is built with [taut](https://crates.io/crates/taut) 0.9, an immediate-mode toolkit, hosted in the app's own Win32 windows.
 
 > **Status:** early work in progress.
 

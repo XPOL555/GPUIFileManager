@@ -1,18 +1,17 @@
 //! User settings, persisted as JSON in `%APPDATA%\FileManager\settings.json`, or in
 //! `settings.json` next to the exe in the portable build (see `Location`).
 //!
-//! Settings are a GPUI global. Every field has a default and unknown or missing
-//! fields are ignored, so old and new files keep loading as settings are added.
+//! Settings live in a process-wide store. Every field has a default and unknown or
+//! missing fields are ignored, so old and new files keep loading as settings are added.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
-use crate::app::ViewMode;
+use crate::view_mode::ViewMode;
 use crate::fs::Sort;
 use crate::i18n::Language;
 use crate::theme::{Accent, ThemeChoice};
@@ -105,11 +104,15 @@ impl Default for Settings {
     }
 }
 
-impl Global for Settings {}
-
 /// Saves run on background threads: only the newest one writes, one at a time.
 static SAVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
+static STORE: Mutex<Option<Settings>> = Mutex::new(None);
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+fn store() -> std::sync::MutexGuard<'static, Option<Settings>> {
+    STORE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The portable build (`--features portable`) keeps its settings next to the exe. The
 /// release ships it as its own exe and zip; the installers ship the other build.
@@ -188,8 +191,21 @@ impl Settings {
             .unwrap_or_default()
     }
 
-    pub fn get(cx: &App) -> &Self {
-        cx.global::<Self>()
+    /// Installs `settings` as the process store. Call once at startup.
+    pub fn install(settings: Settings) {
+        *store() = Some(settings);
+        REVISION.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A copy of the current settings.
+    pub fn current() -> Settings {
+        store().clone().unwrap_or_default()
+    }
+
+    /// How many times the store has changed, so a view can notice a change from
+    /// another window without a toolkit global.
+    pub fn revision() -> u64 {
+        REVISION.load(Ordering::SeqCst)
     }
 
     /// What is kept for `folder`.
@@ -209,26 +225,32 @@ impl Settings {
         }
     }
 
-    /// Applies `f`, saves the result on a background thread and redraws every window.
-    /// Observe with `cx.observe_global_in::<Settings>` to update state that caches settings.
-    pub fn update(cx: &mut App, f: impl FnOnce(&mut Self)) {
-        let mut settings = cx.global::<Self>().clone();
+    /// Applies `f` and saves the result on a background thread. Returns whether
+    /// anything changed.
+    pub fn apply(f: impl FnOnce(&mut Self)) -> bool {
+        let mut guard = store();
+        let current = guard.get_or_insert_with(Settings::default);
+        let mut settings = current.clone();
         f(&mut settings);
-        if &settings == cx.global::<Self>() {
-            return;
+        if &settings == current {
+            return false;
         }
-        cx.set_global(settings.clone());
+        *current = settings.clone();
+        drop(guard);
+        REVISION.fetch_add(1, Ordering::SeqCst);
         let generation = SAVE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-        cx.background_spawn(async move {
-            let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if SAVE_GENERATION.load(Ordering::SeqCst) == generation
-                && let Err(err) = settings.save()
-            {
-                eprintln!("settings: {err}");
-            }
-        })
-        .detach();
-        cx.refresh_windows();
+        std::thread::Builder::new()
+            .name("settings-save".into())
+            .spawn(move || {
+                let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if SAVE_GENERATION.load(Ordering::SeqCst) == generation
+                    && let Err(err) = settings.save()
+                {
+                    eprintln!("settings: {err}");
+                }
+            })
+            .ok();
+        true
     }
 
     /// Writes to a temporary file first so a crash never leaves a truncated file behind.
@@ -245,7 +267,6 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    // Not `super::*`: that glob includes gpui_kit's `test` macro, which shadows `#[test]`.
     use super::{Language, Location, Mode, Settings, ThemeChoice, ViewMode, writable};
     use crate::fs::{Sort, SortKey};
     use std::path::Path;

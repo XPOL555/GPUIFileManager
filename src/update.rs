@@ -1,10 +1,24 @@
 //! Update check against the project's GitHub Releases. Only reports what it found;
 //! the About dialog offers to open the release page.
 
-use gpui_kit::*;
+use std::sync::{Mutex, OnceLock};
+
 use serde::Deserialize;
 
 use crate::shell;
+
+static WAKE: OnceLock<fn()> = OnceLock::new();
+
+/// Registers a callback invoked when a background update check changes status.
+pub fn set_wake(f: fn()) {
+    let _ = WAKE.set(f);
+}
+
+fn notify_wake() {
+    if let Some(wake) = WAKE.get() {
+        wake();
+    }
+}
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
@@ -24,31 +38,34 @@ pub enum UpdateStatus {
     Failed,
 }
 
-impl Global for UpdateStatus {}
+static STATUS: Mutex<UpdateStatus> = Mutex::new(UpdateStatus::Idle);
 
-pub fn status(cx: &App) -> UpdateStatus {
-    cx.try_global::<UpdateStatus>().cloned().unwrap_or_default()
+fn set_status(status: UpdateStatus) {
+    *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = status;
+}
+
+pub fn status() -> UpdateStatus {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Starts a check in the background, unless one is already running.
-pub fn check(cx: &mut App) {
-    if matches!(status(cx), UpdateStatus::Checking) {
+pub fn check() {
+    if matches!(status(), UpdateStatus::Checking) {
         return;
     }
-    cx.set_global(UpdateStatus::Checking);
-    cx.refresh_windows();
-    let task = cx.background_spawn(async { fetch_latest() });
-    cx.spawn(async move |cx| {
-        let status = task.await.unwrap_or_else(|err| {
+    set_status(UpdateStatus::Checking);
+    let spawned = std::thread::Builder::new().name("update-check".into()).spawn(|| {
+        let status = fetch_latest().unwrap_or_else(|err| {
             eprintln!("update check: {err}");
             UpdateStatus::Failed
         });
-        cx.update(|cx| {
-            cx.set_global(status);
-            cx.refresh_windows();
-        });
-    })
-    .detach();
+        set_status(status);
+        notify_wake();
+    });
+    if spawned.is_err() {
+        set_status(UpdateStatus::Failed);
+        notify_wake();
+    }
 }
 
 #[derive(Deserialize)]

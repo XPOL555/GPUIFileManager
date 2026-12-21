@@ -1,17 +1,30 @@
 //! Dragging files, with Explorer and between the app's windows. Every file drag is a
 //! Windows (OLE) drag: the source hands over the shell's own data object, so Explorer
 //! and other apps get every format they know, and each window has a drop target of its
-//! own in place of GPUI's, which always answers "copy". What lies under the cursor
-//! comes from the drop zones the views record while painting.
+//! own. What lies under the cursor comes from the drop zones the views record while
+//! painting.
 //!
-//! The drop target runs inside Windows' drag loop, on the UI thread but outside any
-//! GPUI update: it only reads the zones and sends `hooks::HookEvent`s to the app.
+//! The drop target runs inside Windows' drag loop, on the UI thread: it only reads
+//! the zones and sends `hooks::HookEvent`s to the app.
 
 use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
-use gpui_kit::*;
+/// A drop zone in window coordinates (logical pixels, origin top-left).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ZoneRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl ZoneRect {
+    fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+}
 
 /// What a drop zone is, so the view can highlight it while a drag hovers it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +61,7 @@ impl From<PathBuf> for Target {
 }
 
 struct DropZone {
-    bounds: Bounds<Pixels>,
+    rect: ZoneRect,
     key: SpotKey,
     target: Target,
     /// Zones inside other zones (a folder row inside the view) have a higher one.
@@ -69,36 +82,32 @@ impl DropZones {
         self.zones.clear();
     }
 
-    fn add(&mut self, bounds: Bounds<Pixels>, key: SpotKey, target: Target, priority: u8) {
-        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
-            self.zones.push(DropZone { bounds, key, target, priority });
+    fn add(&mut self, rect: ZoneRect, key: SpotKey, target: Target, priority: u8) {
+        if rect.w > 0.0 && rect.h > 0.0 {
+            self.zones.push(DropZone { rect, key, target, priority });
         }
     }
 
-    /// The zone under `point` (window coordinates): the innermost one.
-    fn at(&self, point: Point<Pixels>) -> Option<(&SpotKey, &Target)> {
+    /// The zone under `(x, y)` (window coordinates): the innermost one.
+    fn at(&self, x: f32, y: f32) -> Option<(&SpotKey, &Target)> {
         self.zones
             .iter()
-            .filter(|z| z.bounds.contains(&point))
+            .filter(|z| z.rect.contains(x, y))
             .max_by_key(|z| z.priority)
             .map(|z| (&z.key, &z.target))
     }
+
+    /// The innermost zone under `(x, y)`, for tests.
+    #[cfg(test)]
+    pub fn hit(&self, x: f32, y: f32) -> Option<(SpotKey, Target)> {
+        self.at(x, y).map(|(key, target)| (key.clone(), target.clone()))
+    }
 }
 
-/// An `on_prepaint` callback recording a drop zone (a folder, usually), clipped to the
-/// visible part of the element (rows scrolled half out of a list).
-pub fn zone(
-    zones: &SharedZones,
-    key: SpotKey,
-    target: impl Into<Target>,
-    priority: u8,
-) -> impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static {
-    let (zones, target) = (zones.clone(), target.into());
-    move |bounds, window, _| {
-        let visible = bounds.intersect(&window.content_mask().bounds);
-        if let Ok(mut zones) = zones.try_borrow_mut() {
-            zones.add(visible, key, target, priority);
-        }
+/// Records a drop zone from a taut layout rect (already in window coordinates).
+pub fn record(zones: &SharedZones, rect: ZoneRect, key: SpotKey, target: impl Into<Target>, priority: u8) {
+    if let Ok(mut zones) = zones.try_borrow_mut() {
+        zones.add(rect, key, target.into(), priority);
     }
 }
 
@@ -240,7 +249,7 @@ mod win {
     use crate::file_ops;
     use crate::hooks::{self, HookEvent};
 
-    /// Replaces GPUI's drop target of `hwnd` with one that knows the window's drop zones.
+    /// Registers a drop target of `hwnd` that knows the window's drop zones.
     pub fn register_drop_target(hwnd: isize, zones: SharedZones) {
         let hwnd = HWND(hwnd as _);
         let helper: Option<IDropTargetHelper> =
@@ -256,9 +265,8 @@ mod win {
 
     /// Drags `paths` until the mouse button is released, over any window, and returns
     /// whether they were dropped somewhere. It runs Windows' modal drag loop, which also
-    /// drives the app's own drop targets: never call it while a GPUI borrow is held, see
-    /// `hooks::start_file_drag`. Nothing is deleted here: whoever takes a move moves the
-    /// files.
+    /// drives the app's own drop targets. Nothing is deleted here: whoever takes a move
+    /// moves the files.
     pub fn drag_files(paths: &[PathBuf], hwnd: isize) -> bool {
         // The button was released before the drag could start: don't drop anywhere.
         if unsafe { GetKeyState(VK_LBUTTON.0 as i32) } >= 0 {
@@ -302,12 +310,12 @@ mod win {
 
     impl DropTarget {
         /// Window coordinates of a screen point.
-        fn to_window(&self, pt: &POINTL) -> Point<Pixels> {
+        fn to_window(&self, pt: &POINTL) -> (f32, f32) {
             let mut p = POINT { x: pt.x, y: pt.y };
             unsafe {
                 let _ = ScreenToClient(self.hwnd, &mut p);
                 let scale = GetDpiForWindow(self.hwnd).max(1) as f32 / 96.;
-                point(px(p.x as f32 / scale), px(p.y as f32 / scale))
+                (p.x as f32 / scale, p.y as f32 / scale)
             }
         }
 
@@ -316,13 +324,13 @@ mod win {
         fn track(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
             let mut drag = self.drag.borrow_mut();
             let Some(drag) = drag.as_mut() else { return DROPEFFECT_NONE };
-            let position = self.to_window(pt);
+            let (x, y) = self.to_window(pt);
             let (spot, drop) = match self
                 .zones
                 .try_borrow()
                 .ok()
                 .as_deref()
-                .and_then(|z| z.at(position).map(|(key, target)| (key.clone(), target.clone())))
+                .and_then(|z| z.at(x, y).map(|(key, target)| (key.clone(), target.clone())))
             {
                 Some((key, Target::Folder(folder))) => {
                     let kind = drop_kind(
@@ -373,16 +381,15 @@ mod win {
         }
     }
 
-    #[allow(non_snake_case)]
     impl IDropTarget_Impl for DropTarget_Impl {
         fn DragEnter(
             &self,
-            pdataobj: Ref<IDataObject>,
-            grfkeystate: MODIFIERKEYS_FLAGS,
+            data_obj: Ref<IDataObject>,
+            key_state: MODIFIERKEYS_FLAGS,
             pt: &POINTL,
-            pdweffect: *mut DROPEFFECT,
+            effect_out: *mut DROPEFFECT,
         ) -> windows::core::Result<()> {
-            let data = pdataobj.ok()?.clone();
+            let data = data_obj.ok()?.clone();
             let paths = file_ops::data_object_paths(&data);
             let has_folders = paths.iter().take(64).any(|p| p.is_dir());
             if has_folders {
@@ -392,8 +399,8 @@ mod win {
             *self.drag.borrow_mut() =
                 Some(Drag { data: data.clone(), paths, has_folders, spot: None, drop: None, described: None });
             unsafe {
-                let effect = self.track(grfkeystate, pt, *pdweffect);
-                *pdweffect = effect;
+                let effect = self.track(key_state, pt, *effect_out);
+                *effect_out = effect;
                 if let Some(helper) = &self.helper {
                     let _ = helper.DragEnter(self.hwnd, &data, &POINT { x: pt.x, y: pt.y }, effect);
                 }
@@ -401,10 +408,10 @@ mod win {
             Ok(())
         }
 
-        fn DragOver(&self, grfkeystate: MODIFIERKEYS_FLAGS, pt: &POINTL, pdweffect: *mut DROPEFFECT) -> windows::core::Result<()> {
+        fn DragOver(&self, key_state: MODIFIERKEYS_FLAGS, pt: &POINTL, effect_out: *mut DROPEFFECT) -> windows::core::Result<()> {
             unsafe {
-                let effect = self.track(grfkeystate, pt, *pdweffect);
-                *pdweffect = effect;
+                let effect = self.track(key_state, pt, *effect_out);
+                *effect_out = effect;
                 if let Some(helper) = &self.helper {
                     let _ = helper.DragOver(&POINT { x: pt.x, y: pt.y }, effect);
                 }
@@ -428,14 +435,14 @@ mod win {
 
         fn Drop(
             &self,
-            pdataobj: Ref<IDataObject>,
-            grfkeystate: MODIFIERKEYS_FLAGS,
+            data_obj: Ref<IDataObject>,
+            key_state: MODIFIERKEYS_FLAGS,
             pt: &POINTL,
-            pdweffect: *mut DROPEFFECT,
+            effect_out: *mut DROPEFFECT,
         ) -> windows::core::Result<()> {
-            let data = pdataobj.ok()?.clone();
+            let data = data_obj.ok()?.clone();
             unsafe {
-                let effect = self.track(grfkeystate, pt, *pdweffect);
+                let effect = self.track(key_state, pt, *effect_out);
                 if let Some(helper) = &self.helper {
                     let _ = helper.Drop(&data, &POINT { x: pt.x, y: pt.y }, effect);
                 }
@@ -443,7 +450,7 @@ mod win {
                 // The app moves the files itself: answering "move" would let the source
                 // delete them, maybe before they are copied. Explorer calls this an
                 // optimized move and expects "none" back.
-                *pdweffect = match &dropped {
+                *effect_out = match &dropped {
                     Some((_, (_, DropKind::Copy))) => DROPEFFECT_COPY,
                     Some((_, (_, DropKind::Favorite))) => DROPEFFECT_LINK,
                     _ => DROPEFFECT_NONE,
